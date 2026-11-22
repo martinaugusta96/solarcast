@@ -1,0 +1,50 @@
+# =====================================================================================
+# SolarCast SG: manual rollback
+# =====================================================================================
+# Actions tab -> "Rollback" -> Run workflow -> enter the commit SHA of a good build.
+# Every image is tagged with its commit SHA, and the Artifact Registry cleanup policy
+# keeps the 10 newest images, so the last 10 releases can be restored in about a minute.
+# Uses the same "production" environment, so a rollback needs the same approval.
+# =====================================================================================
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit SHA (image tag) to roll back to"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+env:
+  REGION: ${{ vars.GCP_REGION }}
+  IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPO }}/solarcast:${{ inputs.sha }}
+  JOBS: "solarcast-forecast solarcast-ingest solarcast-train"
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Check the image exists
+        run: gcloud artifacts docker images describe "$IMAGE" --format='value(image_summary.digest)'
+      - name: Point the three jobs at the chosen image
+        run: |
+          for job in $JOBS; do
+            gcloud run jobs update "$job" --region="$REGION" --image="$IMAGE" --quiet
+          done
+          echo "Rolled back to \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"

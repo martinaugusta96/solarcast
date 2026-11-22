@@ -1,0 +1,8 @@
+# Lint rules used by the CI pipeline (.github/workflows/ci.yml).
+# Kept to error-class rules so the gate catches real bugs (syntax errors, undefined
+# names, unused imports, likely bugs) without restyling the existing code.
+target-version = "py311"
+line-length = 120
+
+[lint]
+select = ["E4", "E7", "E9", "F", "B"]

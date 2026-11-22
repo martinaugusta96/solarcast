@@ -1,0 +1,103 @@
+# =====================================================================================
+# SolarCast SG: Continuous Integration
+# =====================================================================================
+# Runs on every pull request to main and on every push to a feature branch. The CD
+# workflow (cd.yml) also calls it, so the merged commit on main is tested again before
+# anything is built for production.
+#
+# Stages (each one must pass before the next starts):
+#   1. lint        ruff (Python) + bash -n (deploy scripts)
+#   2. test        17 offline pytest tests on the runner
+#   3. container   docker build, the same tests run INSIDE the built image (the exact
+#                  dependency set that would ship), CLI smoke check, Trivy image scan
+#
+# Nothing in this workflow talks to Google Cloud. Pull requests never receive cloud
+# credentials, so a pull request cannot touch the running SolarCast jobs.
+# =====================================================================================
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches-ignore: [main]   # main is covered by cd.yml, which calls this workflow
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"      # same as the python:3.11-slim base image
+
+jobs:
+  lint:
+    name: Lint (ruff + bash -n)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install ruff
+        run: pip install ruff==0.7.4
+      - name: Ruff (Python lint)
+        run: ruff check --output-format=github .
+      - name: bash -n (shell syntax of the deploy scripts)
+        run: |
+          for f in deploy/*.sh; do
+            echo "checking $f"
+            bash -n "$f"
+          done
+
+  test:
+    name: Unit tests (pytest)
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run tests (offline, Open-Meteo is mocked)
+        run: python -m pytest -q --junitxml=pytest-report.xml tests
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-report
+          path: pytest-report.xml
+
+  container:
+    name: Container build, test and scan
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: solarcast:ci-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --pull -t "$IMAGE" .
+      - name: CLI smoke check (entry point starts, all four CLI commands are known)
+        run: |
+          docker run --rm "$IMAGE" --help | tee help.txt
+          grep -q "forecast,train,ingest,evaluate" help.txt
+      - name: Tests inside the image (same dependency versions that would ship)
+        run: |
+          docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint sh "$IMAGE" -c \
+            "pip install -q --no-cache-dir pytest==8.3.3 && python -m pytest -q -p no:cacheprovider tests"
+      - name: Trivy scan (report HIGH and CRITICAL)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.57.0 \
+            image --no-progress --severity HIGH,CRITICAL --ignore-unfixed --format table "$IMAGE"
+      - name: Trivy gate (fail on fixable CRITICAL)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.57.0 \
+            image --no-progress --severity CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"

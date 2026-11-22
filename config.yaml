@@ -1,0 +1,55 @@
+# Singapore solar irradiance forecast - configuration
+# Paths are relative to `storage_root`. storage_root may be a local folder
+# or a Cloud Storage URL such as gs://my-bucket/solarcast
+# (the SOLARCAST_STORAGE_ROOT environment variable overrides it).
+storage_root: ./data
+
+location:
+  name: Singapore
+  latitude: 1.3667
+  longitude: 103.8
+  timezone: Asia/Singapore
+
+openmeteo:
+  forecast_url: https://api.open-meteo.com/v1/forecast
+  historical_forecast_url: https://historical-forecast-api.open-meteo.com/v1/forecast
+  model: best_match            # e.g. best_match, ecmwf_ifs025, gfs_seamless, icon_seamless
+  forecast_days: 3             # today + 2 days ahead
+  # shortwave_radiation is GHI in W/m2, averaged over the preceding hour
+  # (Open-Meteo's equivalent of ECMWF SSRD, already converted from J/m2).
+  target_variable: shortwave_radiation
+  extra_variables:             # stored for feature engineering / ML
+    - direct_radiation
+    - diffuse_radiation
+    - cloud_cover
+    - cloud_cover_low
+    - cloud_cover_mid
+    - cloud_cover_high
+    - temperature_2m
+    - relative_humidity_2m
+  timeout_seconds: 30
+  retries: 3
+
+forecast:
+  max_age_hours: 3             # re-download when newest file is older than this (job runs every 3 h)
+  refresh_tolerance_minutes: 10  # a run up to 10 min early still downloads, so scheduler jitter never skips a refresh
+  output_days_ahead: 1         # 1 = next calendar day (00:00-23:00 SGT)
+  clip_to_clear_sky: true
+
+ground:
+  stations: ["401", "402", "403", "404", "405", "406", "407", "408", "409", "410",
+             "411", "412", "413", "414", "415", "416", "417", "418", "419", "420",
+             "421", "422", "423", "424", "425"]
+  min_stations_per_minute: 5   # minute counted only if this many stations report
+  min_minutes_per_hour: 45     # hour counted only if this many valid minutes
+  max_clear_sky_ratio: 1.5     # readings above 1.5 x clear-sky are treated as invalid
+  max_ghi: 1500
+
+training:
+  lookback_days: 5             # past ~4-5 days of forecast vs observation
+  min_samples_per_hour: 2      # fewer samples -> no correction for that hour
+  daylight_min_clear_sky: 10   # W/m2; hours with less clear-sky GHI are night (correction 0)
+  candidate_methods: [hourly_bias, hourly_linear, random_forest]
+  default_method: hourly_bias  # used if evaluation cannot run (e.g. only one day of data)
+  min_days_for_ml: 3           # random forest only considered with this many days
+  use_historical_api_fallback: true

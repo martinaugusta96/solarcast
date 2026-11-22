@@ -1,0 +1,156 @@
+# =====================================================================================
+# SolarCast SG: Continuous Deployment to Cloud Run Jobs
+# =====================================================================================
+# Trigger: a merge (push) to the protected main branch, or a manual run.
+#
+#   ci          the full CI workflow again, on the merged commit
+#   build       docker build, push to Artifact Registry tagged with the commit SHA
+#   smoke       deploy the new image to a SEPARATE job (smoke-solarcast-forecast) that
+#               writes to gs://BUCKET/ci-smoke/<sha>/, run one real forecast and check
+#               the output has 24 hourly rows. Production is not touched in this stage.
+#   production  waits for approval in the GitHub Environment "production", then points
+#               the three production jobs at the new image. Only the image changes:
+#               arguments, environment, service account, resources and the three Cloud
+#               Scheduler triggers stay exactly as they are. If any update fails, every
+#               job is put back on the image it had before.
+#
+# Authentication: Workload Identity Federation (no JSON key stored in GitHub).
+# One-time setup: deploy/setup_github_cicd.sh, then the repository variables listed
+# in CICD.md.
+# =====================================================================================
+name: CD
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write          # lets the job request a GitHub OIDC token for Workload Identity Federation
+
+concurrency:
+  group: cd-production     # one deployment at a time, never cancelled half-way
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION }}
+  AR_REPO: ${{ vars.AR_REPO }}
+  BUCKET: ${{ vars.GCS_BUCKET }}
+  RUNNER_SA: ${{ vars.RUNNER_SA }}
+  IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPO }}/solarcast:${{ github.sha }}
+  JOBS: "solarcast-forecast solarcast-ingest solarcast-train"   # evaluate is run manually, not deployed here
+  SMOKE_JOB: smoke-solarcast-forecast   # name does not match the "^solarcast-" alert filter
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build and push image
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Docker login to Artifact Registry
+        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+      - name: Build
+        run: |
+          docker build --pull \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -t "$IMAGE" .
+      - name: Push (immutable tag = commit SHA)
+        run: docker push "$IMAGE"
+      - name: Summary
+        run: echo "Pushed \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: Smoke test (separate job, separate folder)
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      SMOKE_ROOT: gs://${{ vars.GCS_BUCKET }}/ci-smoke/${{ github.sha }}
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Deploy the new image to the smoke job
+        run: |
+          gcloud run jobs deploy "$SMOKE_JOB" --region="$REGION" --image="$IMAGE" \
+            --args=forecast --service-account="$RUNNER_SA" \
+            --set-env-vars="SOLARCAST_STORAGE_ROOT=${SMOKE_ROOT}" \
+            --memory=512Mi --cpu=1 --task-timeout=600s --max-retries=0 --quiet
+      - name: Run one real forecast (downloads from Open-Meteo)
+        run: gcloud run jobs execute "$SMOKE_JOB" --region="$REGION" --wait
+      - name: Check the output (24 hourly rows, no missing corrected values)
+        run: |
+          gcloud storage cat "${SMOKE_ROOT}/output/latest_dayahead.csv" > smoke.csv
+          python3 - <<'PY'
+          import csv, sys
+          rows = list(csv.DictReader(open("smoke.csv")))
+          need = {"period_start_local", "ghi_raw_wm2", "ghi_corrected_wm2", "correction_method"}
+          missing = need - set(rows[0]) if rows else need
+          bad = [r["period_start_local"] for r in rows if r.get("ghi_corrected_wm2", "") == ""]
+          print(f"rows={len(rows)} missing_columns={sorted(missing)} empty_values={bad}")
+          sys.exit(0 if len(rows) == 24 and not missing and not bad else 1)
+          PY
+          echo "Smoke forecast OK: \`${SMOKE_ROOT}/output/latest_dayahead.csv\`" >> "$GITHUB_STEP_SUMMARY"
+
+  production:
+    name: Deploy to production jobs
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    environment:
+      name: production   # required reviewers on this environment = manual approval gate
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Record the images running now (rollback point)
+        run: |
+          : > previous_images.txt
+          for job in $JOBS; do
+            img="$(gcloud run jobs describe "$job" --region="$REGION" \
+                   --format='value(spec.template.spec.template.spec.containers[0].image)')"
+            echo "$job $img" | tee -a previous_images.txt
+          done
+          { echo "### Rollback point"; echo '```'; cat previous_images.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Point the three jobs at the new image (image only)
+        run: |
+          for job in $JOBS; do
+            gcloud run jobs update "$job" --region="$REGION" --image="$IMAGE" --quiet
+          done
+      - name: Verify
+        run: |
+          for job in $JOBS; do
+            img="$(gcloud run jobs describe "$job" --region="$REGION" \
+                   --format='value(spec.template.spec.template.spec.containers[0].image)')"
+            echo "$job -> $img"
+            [ "$img" = "$IMAGE" ] || { echo "::error::$job is on $img"; exit 1; }
+          done
+          echo "Deployed \`$IMAGE\` to: $JOBS" >> "$GITHUB_STEP_SUMMARY"
+      - name: Automatic rollback if any step above failed
+        if: failure()
+        run: |
+          while read -r job img; do
+            [ -n "$img" ] || continue
+            echo "rolling back $job to $img"
+            gcloud run jobs update "$job" --region="$REGION" --image="$img" --quiet
+          done < previous_images.txt
+          echo "::warning::Deployment failed; jobs were returned to their previous images."
