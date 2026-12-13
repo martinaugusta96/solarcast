@@ -23,6 +23,7 @@ DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 def read_minute_file(storage: Storage, path: str) -> pd.DataFrame:
     df = storage.read_csv(path)
     if "Tm" not in df.columns:
+    deliberately adding this line to fail the CI
         raise ValueError(f"{path}: missing 'Tm' column")
     df["Tm"] = pd.to_datetime(df["Tm"])
     return df.set_index("Tm").sort_index()
